@@ -129,7 +129,7 @@ export default function HomeScreen() {
 
             {/* Conteúdo da Tela */}
             <View style={styles.estiloView}>
-                <Text style={styles.estilotexto2}>Bem vindo ao Backlogg Manager de ISMS</Text>
+                <Text style={styles.estilotexto2}>Bem vindo ao Backlogg Manager de Ian</Text>
 
                 <TextInput 
                     style={styles.inputestilo}

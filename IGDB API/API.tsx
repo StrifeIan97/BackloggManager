@@ -13,6 +13,7 @@ export interface Platform {
 export interface Game {
   id: number;
   name: string;
+  summary?: string;            // Descrição do jogo na IGDB (opcional)
   first_release_date?: number; // Unix timestamp (opcional)
   rating?: number;             // Pode não existir
   cover?: { url: string };
@@ -20,9 +21,62 @@ export interface Game {
   platforms?: Platform[];
 }
 
+export interface IgdbTimeToBeat {
+  id: number;
+  game_id: number;
+  hastily?: number;    // História principal (segundos)
+  normally?: number;   // História + extras (segundos)
+  completely?: number; // Completista (segundos)
+}
+
+export interface TempoParaZerar {
+  historiaHoras: number | null;
+  historiaExtrasHoras: number | null;
+  completistaHoras: number | null;
+  resumo: string | null; // Ex: "~25h"
+}
+
+function segundosParaHoras(segundos?: number): number | null {
+  if (typeof segundos !== 'number' || segundos <= 0) return null;
+  return Math.round(segundos / 3600);
+}
+
+function montarTempoParaZerar(registro?: IgdbTimeToBeat): TempoParaZerar {
+  const historiaHoras = segundosParaHoras(registro?.hastily);
+  const historiaExtrasHoras = segundosParaHoras(registro?.normally);
+  const completistaHoras = segundosParaHoras(registro?.completely);
+
+  const baseHoras = historiaHoras ?? historiaExtrasHoras;
+
+  return {
+    historiaHoras,
+    historiaExtrasHoras,
+    completistaHoras,
+    resumo: baseHoras ? `~${baseHoras}h` : null,
+  };
+}
+
 // Função para escapar aspas e caracteres especiais
 function escapeQueryString(str: string): string {
   return str.replace(/"/g, '\\"').trim();
+}
+
+// Helper para deixar uma breve descrição limpa e cortada no tamanho desejado
+export function formatGameDescription(
+  summary?: string,
+  maxLength: number = 140
+): string {
+  if (!summary || !summary.trim()) {
+    return 'Descrição não disponível.';
+  }
+
+  const textoLimpo = summary.replace(/\s+/g, ' ').trim();
+
+  if (textoLimpo.length <= maxLength) {
+    return textoLimpo;
+  }
+
+  return `${textoLimpo.slice(0, maxLength).trimEnd()}...`;
 }
 
 // Helper opcional para já deixar as plataformas prontas para exibir na UI
@@ -47,6 +101,90 @@ export function formatGamePlatforms(
   return labels.join(', ');
 }
 
+export async function buscarTempoParaZerar(gameId: number): Promise<TempoParaZerar> {
+  const vazio: TempoParaZerar = {
+    historiaHoras: null,
+    historiaExtrasHoras: null,
+    completistaHoras: null,
+    resumo: null,
+  };
+
+  try {
+    const response: AxiosResponse<IgdbTimeToBeat[]> = await axios({
+      url: 'https://api.igdb.com/v4/game_time_to_beats',
+      method: 'POST',
+      headers: {
+        'Client-ID': CLIENT_ID,
+        Authorization: `Bearer ${ACCESS_TOKEN}`,
+        Accept: 'application/json',
+        'Content-Type': 'text/plain',
+      },
+      data: `
+        fields game_id, hastily, normally, completely;
+        where game_id = ${gameId};
+        limit 1;
+      `,
+    });
+
+    if (!response.data || !Array.isArray(response.data) || response.data.length === 0) {
+      return vazio;
+    }
+
+    return montarTempoParaZerar(response.data[0]);
+  } catch (error: any) {
+    if (error.response) {
+      console.error('IGDB TimeToBeat Error:', error.response.status, error.response.data);
+    } else {
+      console.error('TimeToBeat Request Error:', error.message);
+    }
+    return vazio;
+  }
+}
+
+export async function buscarTemposParaZerarEmLote(
+  gameIds: number[]
+): Promise<Record<number, TempoParaZerar>> {
+  const resultado: Record<number, TempoParaZerar> = {};
+  if (gameIds.length === 0) return resultado;
+
+  const idsUnicos = Array.from(new Set(gameIds));
+
+  try {
+    const response: AxiosResponse<IgdbTimeToBeat[]> = await axios({
+      url: 'https://api.igdb.com/v4/game_time_to_beats',
+      method: 'POST',
+      headers: {
+        'Client-ID': CLIENT_ID,
+        Authorization: `Bearer ${ACCESS_TOKEN}`,
+        Accept: 'application/json',
+        'Content-Type': 'text/plain',
+      },
+      data: `
+        fields game_id, hastily, normally, completely;
+        where game_id = (${idsUnicos.join(',')});
+        limit ${idsUnicos.length};
+      `,
+    });
+
+    if (!response.data || !Array.isArray(response.data)) {
+      return resultado;
+    }
+
+    for (const registro of response.data) {
+      resultado[registro.game_id] = montarTempoParaZerar(registro);
+    }
+
+    return resultado;
+  } catch (error: any) {
+    if (error.response) {
+      console.error('IGDB Batch TimeToBeat Error:', error.response.status, error.response.data);
+    } else {
+      console.error('Batch TimeToBeat Request Error:', error.message);
+    }
+    return resultado;
+  }
+}
+
 export async function searchGamesByName(
   name: string,
   limit: number = 30
@@ -65,7 +203,7 @@ export async function searchGamesByName(
       },
       data: `
         search "${safeName}";
-        fields name, cover.url, rating, first_release_date, category, platforms.name, platforms.abbreviation;
+        fields name, summary, cover.url, rating, first_release_date, category, platforms.name, platforms.abbreviation;
         limit ${limit};
       `,
     });
@@ -95,7 +233,7 @@ export async function searchGamesByName(
         nomeLower.includes(termo)
       );
 
-       //Filtra "ost" apenas como palavra isolada (ex: "Game OST"), nunca dentro de "lost"
+      // Filtra "ost" apenas como palavra isolada (ex: "Game OST"), nunca dentro de "lost"
       const temOstIsolado = /\bost\b/i.test(game.name);
 
       return !contemTermoProibido && !temOstIsolado;

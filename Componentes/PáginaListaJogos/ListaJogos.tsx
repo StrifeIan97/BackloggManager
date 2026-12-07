@@ -1,4 +1,11 @@
-import { Game, formatGamePlatforms, searchGamesByName } from "@/IGDB API/API";
+import {
+  Game,
+  TempoParaZerar,
+  buscarTemposParaZerarEmLote,
+  formatGameDescription,
+  formatGamePlatforms,
+  searchGamesByName,
+} from "@/IGDB API/API";
 import { useEffect, useState } from "react";
 import {
   ActivityIndicator,
@@ -13,7 +20,10 @@ import {
   TouchableOpacity,
   View,
 } from "react-native";
+import { sincronizarNotificacoesBacklog } from "../../services/notifications"; // 👈 Ajuste o caminho se necessário
 import { supabase } from "../../supabase/Client/SupaBaseClient";
+
+type OrdenacaoTipo = "data_adicao" | "nome";
 
 interface SavedGame {
   id: string;
@@ -25,15 +35,22 @@ interface SavedGame {
   status: "terminado" | "jogando" | "quer_jogar";
   completed_year: number | null;
   user_id: string;
+  created_at?: string;
 }
 
 export default function ListaJogos() {
   const [games, setGames] = useState<Game[]>([]);
+  const [duracoesMap, setDuracoesMap] = useState<Record<number, TempoParaZerar>>({});
   const [savedGames, setSavedGames] = useState<SavedGame[]>([]);
   const [loading, setLoading] = useState(false);
   const [loadingSaved, setLoadingSaved] = useState(true);
   const [query, setQuery] = useState("");
   const [anoSelecionado, setAnoSelecionado] = useState<number | "todos">("todos");
+
+  // Estados de ordenação para cada uma das três listas
+  const [ordenacaoTerminados, setOrdenacaoTerminados] = useState<OrdenacaoTipo>("data_adicao");
+  const [ordenacaoJogando, setOrdenacaoJogando] = useState<OrdenacaoTipo>("data_adicao");
+  const [ordenacaoQuerJogar, setOrdenacaoQuerJogar] = useState<OrdenacaoTipo>("data_adicao");
 
   // Estados do Modal de Adicionar Ano (ao zerar da busca)
   const [modalAnoVisivel, setModalAnoVisivel] = useState(false);
@@ -43,6 +60,43 @@ export default function ListaJogos() {
   // ⚙️ Estados para o Modal de Ações (Mudar Status / Excluir Jogo Salvo)
   const [modalAcoesVisivel, setModalAcoesVisivel] = useState(false);
   const [jogoSelecionado, setJogoSelecionado] = useState<SavedGame | null>(null);
+
+  // Verifica se o jogo ainda não foi lançado (release_date no futuro)
+  const jogoAindaNaoLancado = (releaseDate: number | null | undefined): boolean => {
+    if (!releaseDate) return true;
+    return releaseDate * 1000 > Date.now();
+  };
+
+  // Centraliza a validação para listas que exigem jogo já lançado ("jogando" e "terminado")
+  const podeAdicionarEmListaAtiva = (
+    nomeJogo: string,
+    status: "terminado" | "jogando" | "quer_jogar",
+    releaseDate: number | null | undefined
+  ): boolean => {
+    if ((status === "jogando" || status === "terminado") && jogoAindaNaoLancado(releaseDate)) {
+      const destino = status === "terminado" ? "Terminado" : "Jogando";
+      Alert.alert(
+        "Jogo ainda não lançado",
+        `"${nomeJogo}" ainda não foi lançado e não pode ser adicionado em "${destino}". Coloque-o em "Quero Jogar" até o lançamento!`
+      );
+      return false;
+    }
+    return true;
+  };
+
+  const ordenarLista = (lista: SavedGame[], tipo: OrdenacaoTipo): SavedGame[] => {
+    const copia = [...lista];
+    if (tipo === "nome") {
+      return copia.sort((a, b) =>
+        a.name.localeCompare(b.name, "pt-BR", { sensitivity: "base" })
+      );
+    }
+    return copia.sort((a, b) => {
+      const timeA = a.created_at ? new Date(a.created_at).getTime() : 0;
+      const timeB = b.created_at ? new Date(b.created_at).getTime() : 0;
+      return timeB - timeA;
+    });
+  };
 
   const fetchSavedGames = async () => {
     setLoadingSaved(true);
@@ -59,7 +113,9 @@ export default function ListaJogos() {
         .order("created_at", { ascending: false });
 
       if (error) throw error;
-      setSavedGames((data as SavedGame[]) || []);
+      const lista = (data as SavedGame[]) || [];
+      setSavedGames(lista);
+      sincronizarNotificacoesBacklog(lista);
     } catch (err: any) {
       Alert.alert("Erro", err.message || "Falha ao carregar seus jogos.");
     } finally {
@@ -71,12 +127,24 @@ export default function ListaJogos() {
     fetchSavedGames();
   }, []);
 
+  const limparResultadosBusca = () => {
+    setGames([]);
+    setDuracoesMap({});
+  };
+
   const handleSearch = async () => {
     if (!query.trim()) return;
     setLoading(true);
     try {
       const results = await searchGamesByName(query);
       setGames(results);
+
+      if (results.length > 0) {
+        const tempos = await buscarTemposParaZerarEmLote(results.map((g) => g.id));
+        setDuracoesMap(tempos);
+      } else {
+        setDuracoesMap({});
+      }
     } catch (err) {
       console.error(err);
       Alert.alert("Erro", "Falha ao buscar jogos na IGDB.");
@@ -86,6 +154,9 @@ export default function ListaJogos() {
   };
 
   const abrirModalAnoZerado = (item: Game) => {
+    if (!podeAdicionarEmListaAtiva(item.name, "terminado", item.first_release_date)) {
+      return;
+    }
     setJogoParaZerar(item);
     setAnoDigitado(String(new Date().getFullYear()));
     setModalAnoVisivel(true);
@@ -107,6 +178,10 @@ export default function ListaJogos() {
     status: "terminado" | "jogando" | "quer_jogar",
     completedYear: number | null = null
   ) => {
+    if (!podeAdicionarEmListaAtiva(item.name, status, item.first_release_date)) {
+      return;
+    }
+
     try {
       const {
         data: { user },
@@ -157,9 +232,13 @@ export default function ListaJogos() {
       if (error) throw error;
 
       if (inserted) {
-        setSavedGames((prev) => [inserted as SavedGame, ...prev]);
+        setSavedGames((prev) => {
+          const atualizada = [inserted as SavedGame, ...prev];
+          sincronizarNotificacoesBacklog(atualizada);
+          return atualizada;
+        });
       }
-      setGames([]);
+      limparResultadosBusca();
       setQuery("");
       Alert.alert("Sucesso", `"${item.name}" adicionado!`);
     } catch (err: any) {
@@ -176,6 +255,10 @@ export default function ListaJogos() {
   // 🔄 Alterar o status do jogo salvo diretamente pelo modal
   const alterarStatusJogo = async (novoStatus: "terminado" | "jogando" | "quer_jogar") => {
     if (!jogoSelecionado) return;
+
+    if (!podeAdicionarEmListaAtiva(jogoSelecionado.name, novoStatus, jogoSelecionado.release_date)) {
+      return;
+    }
 
     try {
       const updateData: any = {
@@ -210,7 +293,11 @@ export default function ListaJogos() {
 
       if (error) throw error;
 
-      setSavedGames((prev) => prev.filter((g) => g.id !== jogoSelecionado.id));
+      setSavedGames((prev) => {
+        const atualizada = prev.filter((g) => g.id !== jogoSelecionado.id);
+        sincronizarNotificacoesBacklog(atualizada);
+        return atualizada;
+      });
       setModalAcoesVisivel(false);
       setJogoSelecionado(null);
     } catch (err: any) {
@@ -228,13 +315,63 @@ export default function ListaJogos() {
     )
   ).sort((a, b) => b - a);
 
-  const terminadosFiltrados =
+  const terminadosFiltrados = ordenarLista(
     anoSelecionado === "todos"
       ? todosTerminados
-      : todosTerminados.filter((g) => g.completed_year === anoSelecionado);
+      : todosTerminados.filter((g) => g.completed_year === anoSelecionado),
+    ordenacaoTerminados
+  );
 
-  const jogando = savedGames.filter((g) => g.status === "jogando");
-  const querJogar = savedGames.filter((g) => g.status === "quer_jogar");
+  const jogando = ordenarLista(
+    savedGames.filter((g) => g.status === "jogando"),
+    ordenacaoJogando
+  );
+
+  const querJogar = ordenarLista(
+    savedGames.filter((g) => g.status === "quer_jogar"),
+    ordenacaoQuerJogar
+  );
+
+  const renderControlesOrdenacao = (
+    ordenacaoAtual: OrdenacaoTipo,
+    onChangeOrdenacao: (tipo: OrdenacaoTipo) => void
+  ) => (
+    <View style={styles.ordenacaoRow}>
+      <TouchableOpacity
+        style={[
+          styles.chipOrdenacao,
+          ordenacaoAtual === "data_adicao" && styles.chipOrdenacaoAtivo,
+        ]}
+        onPress={() => onChangeOrdenacao("data_adicao")}
+      >
+        <Text
+          style={[
+            styles.chipOrdenacaoTexto,
+            ordenacaoAtual === "data_adicao" && styles.chipOrdenacaoTextoAtivo,
+          ]}
+        >
+          Data de adição
+        </Text>
+      </TouchableOpacity>
+
+      <TouchableOpacity
+        style={[
+          styles.chipOrdenacao,
+          ordenacaoAtual === "nome" && styles.chipOrdenacaoAtivo,
+        ]}
+        onPress={() => onChangeOrdenacao("nome")}
+      >
+        <Text
+          style={[
+            styles.chipOrdenacaoTexto,
+            ordenacaoAtual === "nome" && styles.chipOrdenacaoTextoAtivo,
+          ]}
+        >
+          Nome (A–Z)
+        </Text>
+      </TouchableOpacity>
+    </View>
+  );
 
   const renderListaHorizontal = (lista: SavedGame[]) => {
     if (lista.length === 0) {
@@ -247,7 +384,7 @@ export default function ListaJogos() {
         showsHorizontalScrollIndicator={false}
         data={lista}
         keyExtractor={(item) => item.id.toString()}
-        renderItem={({ item }:{item: SavedGame}) => (
+        renderItem={({ item }: { item: SavedGame }) => (
           <TouchableOpacity
             style={styles.savedCard}
             onLongPress={() => lidarComLongPress(item)}
@@ -279,8 +416,8 @@ export default function ListaJogos() {
     <ScrollView style={styles.container} contentContainerStyle={{ paddingBottom: 40 }}>
       <TextInput
         style={styles.searchBar}
-        placeholder="Pesquisar jogo na IGDB..."
-        placeholderTextColor="#888" // 👈 Adicione esta linha
+        placeholder="Pesquisar jogo"
+        placeholderTextColor="#888"
         value={query}
         onChangeText={setQuery}
         onSubmitEditing={handleSearch}
@@ -292,7 +429,7 @@ export default function ListaJogos() {
         <View style={styles.resultadosContainer}>
           <View style={styles.resultadosHeader}>
             <Text style={styles.subtitulo}>Resultados da busca:</Text>
-            <TouchableOpacity onPress={() => setGames([])}>
+            <TouchableOpacity onPress={limparResultadosBusca}>
               <Text style={{ color: "#d9534f", fontWeight: "bold" }}>Fechar</Text>
             </TouchableOpacity>
           </View>
@@ -303,6 +440,8 @@ export default function ListaJogos() {
                 ? item.cover.url
                 : `https:${item.cover.url}`
               : undefined;
+
+            const duracaoTexto = duracoesMap[item.id]?.resumo;
 
             return (
               <View key={item.id} style={styles.item}>
@@ -323,6 +462,12 @@ export default function ListaJogos() {
                         useAbbreviation: true,
                         maxItems: 3,
                       })}
+                    </Text>
+                    {duracaoTexto && (
+                      <Text style={styles.metaText}>Duração estimada: {duracaoTexto}</Text>
+                    )}
+                    <Text style={styles.descriptionText} numberOfLines={3}>
+                      {formatGameDescription(item.summary, 150)}
                     </Text>
                   </View>
                 </View>
@@ -363,6 +508,8 @@ export default function ListaJogos() {
             <Text style={styles.textoEstilo}>
               Jogos que você terminou ({terminadosFiltrados.length})
             </Text>
+
+            {renderControlesOrdenacao(ordenacaoTerminados, setOrdenacaoTerminados)}
 
             {anosDisponiveis.length > 0 && (
               <ScrollView
@@ -414,11 +561,13 @@ export default function ListaJogos() {
 
           <View style={styles.secao}>
             <Text style={styles.textoEstilo}>Jogando atualmente ({jogando.length})</Text>
+            {renderControlesOrdenacao(ordenacaoJogando, setOrdenacaoJogando)}
             {renderListaHorizontal(jogando)}
           </View>
 
           <View style={styles.secao}>
             <Text style={styles.textoEstilo}>Jogos que você quer jogar ({querJogar.length})</Text>
+            {renderControlesOrdenacao(ordenacaoQuerJogar, setOrdenacaoQuerJogar)}
             {renderListaHorizontal(querJogar)}
           </View>
         </>
@@ -481,7 +630,7 @@ export default function ListaJogos() {
             <Text style={styles.modalSubtitulo}>{jogoSelecionado?.name}</Text>
 
             <Text style={styles.labelOpcao}>Mover para:</Text>
-            
+
             {jogoSelecionado?.status !== "terminado" && (
               <TouchableOpacity
                 style={[styles.btnAcaoLista, { backgroundColor: "#2ecc71" }]}
@@ -541,7 +690,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 12,
     backgroundColor: "#fff",
     marginBottom: 10,
-    color: "#000"
+    color: "#000",
   },
   resultadosContainer: { marginBottom: 20 },
   resultadosHeader: {
@@ -560,6 +709,31 @@ const styles = StyleSheet.create({
   btnStatusText: { color: "#fff", fontWeight: "bold", fontSize: 12 },
   secao: { marginTop: 18 },
   textoEstilo: { fontSize: 18, fontWeight: "bold", marginBottom: 8 },
+  ordenacaoRow: {
+    flexDirection: "row",
+    gap: 8,
+    marginBottom: 10,
+  },
+  chipOrdenacao: {
+    paddingHorizontal: 12,
+    paddingVertical: 5,
+    borderRadius: 16,
+    backgroundColor: "#eceff1",
+    borderWidth: 1,
+    borderColor: "#cfd8dc",
+  },
+  chipOrdenacaoAtivo: {
+    backgroundColor: "#4895ef",
+    borderColor: "#4895ef",
+  },
+  chipOrdenacaoTexto: {
+    fontSize: 12,
+    fontWeight: "600",
+    color: "#455a64",
+  },
+  chipOrdenacaoTextoAtivo: {
+    color: "#fff",
+  },
   vazio: { color: "#888", fontStyle: "italic" },
   savedCard: { width: 100, marginRight: 12 },
   savedTitle: { fontSize: 12, fontWeight: "600", marginTop: 4 },
@@ -627,5 +801,16 @@ const styles = StyleSheet.create({
     fontSize: 12,
     color: "#555",
     marginTop: 4,
+  },
+  metaText: {
+    fontSize: 12,
+    color: "#555",
+    marginTop: 3,
+  },
+  descriptionText: {
+    fontSize: 12,
+    color: "#444",
+    marginTop: 6,
+    lineHeight: 17,
   },
 });
