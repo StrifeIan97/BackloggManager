@@ -10,6 +10,11 @@ export interface Platform {
   abbreviation?: string;
 }
 
+export interface Genre {
+  id?: number;
+  name: string;
+}
+
 export interface Game {
   id: number;
   name: string;
@@ -19,6 +24,7 @@ export interface Game {
   cover?: { url: string };
   category?: number;
   platforms?: Platform[];
+  genres?: Genre[];            // Gêneros do jogo na IGDB (opcional)
 }
 
 export interface IgdbTimeToBeat {
@@ -92,6 +98,26 @@ export function formatGamePlatforms(
   const labels = platforms.map((p) =>
     useAbbreviation ? p.abbreviation || p.name : p.name
   );
+
+  if (maxItems && labels.length > maxItems) {
+    const remaining = labels.length - maxItems;
+    return `${labels.slice(0, maxItems).join(', ')} +${remaining}`;
+  }
+
+  return labels.join(', ');
+}
+
+// Helper para formatar os gêneros do jogo para a UI
+export function formatGameGenres(
+  genres?: Genre[],
+  options: { maxItems?: number } = {}
+): string {
+  if (!genres || genres.length === 0) {
+    return 'Gênero não informado';
+  }
+
+  const { maxItems } = options;
+  const labels = genres.map((g) => g.name);
 
   if (maxItems && labels.length > maxItems) {
     const remaining = labels.length - maxItems;
@@ -197,13 +223,13 @@ export async function searchGamesByName(
       method: 'POST',
       headers: {
         'Client-ID': CLIENT_ID,
-        'Authorization': `Bearer ${ACCESS_TOKEN}`,
-        'Accept': 'application/json',
+        Authorization: `Bearer ${ACCESS_TOKEN}`,
+        Accept: 'application/json',
         'Content-Type': 'text/plain',
       },
       data: `
         search "${safeName}";
-        fields name, summary, cover.url, rating, first_release_date, category, platforms.name, platforms.abbreviation;
+        fields name, summary, cover.url, rating, first_release_date, category, platforms.name, platforms.abbreviation, genres.name;
         limit ${limit};
       `,
     });
@@ -221,12 +247,12 @@ export async function searchGamesByName(
       const nomeLower = game.name.toLowerCase();
 
       const termosProibidos = [
-        "dlc",
-        "expansion",
-        "add-on",
-        "addon",
-        "soundtrack",
-        "season pass",
+        'dlc',
+        'expansion',
+        'add-on',
+        'addon',
+        'soundtrack',
+        'season pass',
       ];
 
       const contemTermoProibido = termosProibidos.some((termo) =>
